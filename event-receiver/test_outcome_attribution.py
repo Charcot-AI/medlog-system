@@ -1,12 +1,16 @@
 import copy
 import json
+import os
 import tempfile
+import time
 import unittest
 from collections import Counter
 from contextlib import ExitStack, closing
 from pathlib import Path
 from threading import Lock
 from unittest.mock import patch
+from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from opentelemetry.sdk._logs import LoggerProvider
@@ -130,3 +134,63 @@ class OutcomeAttributionTests(unittest.TestCase):
             attrs = records[feedback['event_id']].attributes
             self.assertEqual(attrs['medlog.parent_event_id'], feedback['parent_event_id'])
             self.assertEqual(attrs['medlog.run_id'], feedback['run_id'])
+
+
+@unittest.skipUnless(os.getenv('MEDLOG_CLICKHOUSE_URL'), 'requires a running MedLog stack')
+class ClickHouseOutcomeAttributionTests(unittest.TestCase):
+    def query(self, sql):
+        with urlopen(os.environ['MEDLOG_CLICKHOUSE_URL'], (sql + ' FORMAT JSON').encode(), timeout=10) as response:
+            return json.load(response)['data']
+
+    def replay(self, case, swap):
+        events = case['interaction'] + case['outcomes']
+        ids = {value: str(uuid4()) for event in events for key, value in event['payload'].items()
+               if key in ('event_id', 'run_id', 'parent_event_id')}
+        outcomes = [event['payload'] for event in case['outcomes']]
+        if swap:
+            for key in ('run_id', 'parent_event_id'):
+                outcomes[0][key], outcomes[1][key] = outcomes[1][key], outcomes[0][key]
+        for event in events:
+            payload = {key: ids[value] if key in ('event_id', 'run_id', 'parent_event_id') else value
+                       for key, value in event['payload'].items()}
+            request = Request(
+                os.environ['MEDLOG_REPLAY_API_URL'].rstrip('/') + '/event/' + event['type'],
+                data=json.dumps(payload).encode(),
+                headers={'Content-Type': 'application/json', 'X-API-Key': os.environ['MEDLOG_REPLAY_API_KEY']},
+            )
+            with urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 201)
+
+        receipts = case['answer_key']
+        run_ids = ', '.join("'" + ids[receipt['run_id']] + "'" for receipt in receipts.values())
+        where = f'WHERE RunId IN ({run_ids})'
+        deadline = time.monotonic() + 30
+        while True:
+            counts = self.query(
+                f'SELECT RunId, EventType, count() AS n FROM medlog.medlog_events {where} GROUP BY RunId, EventType',
+            )
+            if sum(int(row['n']) for row in counts) >= len(events) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        self.assertEqual(sum(int(row['n']) for row in counts), len(events))
+
+        feedback = next(event['payload'] for event in case['interaction'] if event['type'] == 'user-feedback')
+        expected = {}
+        for run, source in (('shuttle', 'backup'), ('backup', 'shuttle')):
+            inference = receipts[run]
+            outcome = receipts[source if swap else run]
+            expected[ids[inference['inference_event_id']]] = {
+                'RunId': ids[inference['run_id']],
+                'outcomes': [[ids[outcome['outcome_event_id']], outcome['outcome_type']]],
+                'feedback': [[ids[feedback['event_id']], feedback['feedback']['feedback_type']]]
+                if inference['run_id'] == feedback['run_id'] else [],
+            }
+        rows = self.query(f'SELECT RunId, InferenceEventId, outcomes, feedback FROM medlog.medlog_inference_view {where}')
+        self.assertEqual(len(rows), len(expected))
+        self.assertEqual({row.pop('InferenceEventId'): row for row in rows}, expected)
+        run_names = {ids[receipt['run_id']]: name for name, receipt in receipts.items()}
+        return {(run_names[row['RunId']], row['EventType']): int(row['n']) for row in counts}
+
+    def test_outcome_swap_in_clickhouse(self):
+        case = json.loads(FIXTURE.read_text(encoding='utf-8'))
+        self.assertEqual(self.replay(copy.deepcopy(case), swap=False), self.replay(case, swap=True))
